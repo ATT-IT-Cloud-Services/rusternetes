@@ -1868,9 +1868,11 @@ impl Kubelet {
                     debug!("Pod {}/{} already has CreateContainer(Config)Error, retrying without status reset", namespace, pod_name);
                 }
 
-                // Start the pod with timeout
+                // Start the pod with timeout. Image pre-pulls and volume binds
+                // happen inside start_pod; 30s was shorter than a cold pull and
+                // left a half-created sandbox for the next attempt.
                 match tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
+                    std::time::Duration::from_secs(90),
                     self.runtime.start_pod(pod),
                 )
                 .await

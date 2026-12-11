@@ -647,9 +647,23 @@ impl ContainerRuntime {
             })
             .await
         {
-            // Remove old containers in parallel for faster cleanup
+            // Remove old containers in parallel for faster cleanup. The pause
+            // container is the pod sandbox, not an app container: it is adopted
+            // by start_pause_container and must never be deleted here. A
+            // cancelled earlier attempt can leave it in "created" state, and
+            // deleting it raced the next attempt ("409 name already in use").
             let remove_futures: Vec<_> = containers
                 .iter()
+                .filter(|c| {
+                    !c.names
+                        .as_ref()
+                        .map(|names| {
+                            names
+                                .iter()
+                                .any(|name| name.trim_start_matches('/').ends_with("_pause"))
+                        })
+                        .unwrap_or(false)
+                })
                 .filter_map(|c| c.id.as_ref())
                 .map(|id| {
                     debug!("Removing old container {} for pod {}", id, pod_name);
@@ -1268,72 +1282,85 @@ impl ContainerRuntime {
     /// correctly populate Downward API env vars like `status.podIP`.
     ///
     /// Returns the IP address assigned to the pause container.
+    /// Ensures the pod sandbox is running. Called right before app containers are
+    /// created: a sandbox that exists but is not running (state `created`) cannot
+    /// be joined, and recreating it after an image pull is cheap compared to a
+    /// pod that never starts.
+    async fn ensure_pause_running(&self, pod_name: &str, pod: &Pod) -> Result<()> {
+        let pause_name = format!("{}_pause", pod_name);
+        match self.backend.inspect_container(&pause_name).await {
+            Ok(info) if info.state.as_ref().and_then(|s| s.running).unwrap_or(false) => Ok(()),
+            _ => {
+                warn!(
+                    "Pod sandbox {} is not running before container start, re-creating it",
+                    pause_name
+                );
+                self.start_pause_container(pod_name, pod).await.map(|_| ())
+            }
+        }
+    }
+
+    /// Adopt an existing sandbox: start it if needed and wait for a running
+    /// container. Returns the pod IP when the sandbox is usable, `None` when it
+    /// is absent or cannot be started. Never removes anything.
+    async fn adopt_existing_pause(&self, pause_name: &str) -> Option<String> {
+        for _ in 0..50 {
+            let Ok(info) = self.backend.inspect_container(pause_name).await else {
+                // The container has not been created yet (or is being removed).
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            };
+            let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
+            if !running {
+                let _ = self.backend.start_container(pause_name).await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            let ip = info
+                .network_settings
+                .as_ref()
+                .and_then(|ns| ns.networks.as_ref())
+                .and_then(|networks| networks.get(&self.network))
+                .and_then(|network| network.ip_address.clone())
+                .or_else(|| {
+                    info.network_settings
+                        .as_ref()
+                        .and_then(|ns| ns.ip_address.clone())
+                })
+                .unwrap_or_default();
+            if !ip.is_empty() && ip != "0.0.0.0" {
+                info!(
+                    "Adopted the existing pause container {} with IP {}",
+                    pause_name, ip
+                );
+                return Some(ip);
+            }
+            // Running but the address is not visible yet: poll a little longer.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // A running sandbox without a visible address is still better than a
+        // failed pod start: app containers join it by name, not by IP.
+        if let Ok(info) = self.backend.inspect_container(pause_name).await {
+            if info.state.as_ref().and_then(|s| s.running).unwrap_or(false) {
+                info!(
+                    "Adopted the existing pause container {} without a visible IP",
+                    pause_name
+                );
+                return Some(String::new());
+            }
+        }
+        None
+    }
+
     async fn start_pause_container(&self, pod_name: &str, pod: &Pod) -> Result<String> {
         let pause_name = format!("{}_pause", pod_name);
 
         // Check if pause container already exists and is running — if so, just return its IP.
         // Recreating the pause container would destroy all containers sharing its network namespace.
-        if let Ok(inspect) = self.backend.inspect_container(&pause_name).await {
-            let state = inspect.state.as_ref();
-            let is_running = state.and_then(|s| s.running).unwrap_or(false);
-
-            if is_running {
-                // Pause container is already running — return its IP
-                if let Some(network_settings) = inspect.network_settings {
-                    if let Some(networks) = network_settings.networks {
-                        if let Some(network_info) = networks.get(&self.network) {
-                            if let Some(ip) = &network_info.ip_address {
-                                if !ip.is_empty() {
-                                    debug!(
-                                        "Pause container {} already running with IP {}",
-                                        pause_name, ip
-                                    );
-                                    return Ok(ip.clone());
-                                }
-                            }
-                        }
-                    }
-                }
+        if self.backend.inspect_container(&pause_name).await.is_ok() {
+            if let Some(ip) = self.adopt_existing_pause(&pause_name).await {
+                return Ok(ip);
             }
-
-            // Remove dependent containers first (required for Podman which
-            // refuses to remove a container that has dependents).
-            if let Ok(containers) = self
-                .backend
-                .list_containers(ListContainersOptions {
-                    all: true,
-                    ..Default::default()
-                })
-                .await
-            {
-                let network_mode_key = format!("container:{}", pause_name);
-                for c in &containers {
-                    let is_dependent = c
-                        .host_config
-                        .as_ref()
-                        .and_then(|hc| hc.network_mode.as_deref())
-                        .map(|nm| nm == network_mode_key)
-                        .unwrap_or(false);
-                    if is_dependent {
-                        if let Some(id) = &c.id {
-                            let _ = self
-                                .backend
-                                .stop_container(id, StopContainerOptions { t: 0 })
-                                .await;
-                            let _ = self
-                                .backend
-                                .remove_container(id, RemoveContainerOptions { force: true })
-                                .await;
-                        }
-                    }
-                }
-            }
-            // Pause container exists but is not running — remove it
-            let remove_options = RemoveContainerOptions { force: true };
-            let _ = self
-                .backend
-                .remove_container(&pause_name, remove_options)
-                .await;
         }
 
         // Collect all ports from all containers in the pod.
@@ -1377,6 +1404,17 @@ impl ContainerRuntime {
                 }
             }
         }
+
+        let host_network = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.host_network)
+            .unwrap_or(false);
+        let host_pid = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.host_pid)
+            .unwrap_or(false);
 
         // Create the pause container using busybox with sleep infinity.
         // This holds the pod's network namespace so all real containers can
@@ -1427,7 +1465,16 @@ impl ContainerRuntime {
                 Some(exposed_ports)
             },
             host_config: Some(HostConfig {
-                network_mode: Some(self.network.clone()),
+                network_mode: if host_network {
+                    Some("host".to_string())
+                } else {
+                    Some(self.network.clone())
+                },
+                pid_mode: if host_pid {
+                    Some("host".to_string())
+                } else {
+                    None
+                },
                 // Shareable IPC so app containers can join via ipc_mode=container:pause
                 ipc_mode: Some("shareable".to_string()),
                 dns: if is_coredns {
@@ -1468,6 +1515,12 @@ impl ContainerRuntime {
                         "Pause container {} already exists, removing and retrying",
                         pause_name
                     );
+                    // A 409 means the sandbox already exists (often created by a
+                    // previous, cancelled start attempt). Adopt and start it
+                    // instead of deleting a working network namespace.
+                    if let Some(ip) = self.adopt_existing_pause(&pause_name).await {
+                        return Ok(ip);
+                    }
                     // Remove dependent containers first (required for Podman which
                     // refuses to remove a container that has dependents).
                     if let Ok(containers) = self
@@ -3816,6 +3869,21 @@ impl ContainerRuntime {
         // When using container:<pause> network mode, ports must be declared on the
         // pause container (which owns the network namespace), not on child containers.
         // Docker rejects port declarations on containers that join another's network.
+        let host_network = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.host_network)
+            .unwrap_or(false);
+        let host_pid = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.host_pid)
+            .unwrap_or(false);
+        let host_ipc = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.host_ipc)
+            .unwrap_or(false);
         let using_pause_network = !self.use_cni && netns_path.is_none();
 
         let mut exposed_ports = HashMap::new();
@@ -4410,19 +4478,25 @@ impl ContainerRuntime {
                 // we fell back to the Docker bridge which gave each container its
                 // OWN IP — breaking pod proxy, service routing, and inter-container
                 // communication. K8s ref: all containers share the pod sandbox network.
-                network_mode: if let Some(netns) = netns_path {
+                network_mode: if host_network {
+                    Some("host".to_string())
+                } else if let Some(netns) = netns_path {
                     Some(format!("ns:{}", netns))
                 } else {
                     // Always use pause container's network namespace
                     Some(format!("container:{}_pause", pod_name))
                 },
                 // Share IPC and PID namespaces with pause container (K8s pod semantics)
-                ipc_mode: if !self.use_cni {
+                ipc_mode: if host_ipc {
+                    Some("host".to_string())
+                } else if !self.use_cni {
                     Some(format!("container:{}_pause", pod_name))
                 } else {
                     None
                 },
-                pid_mode: if pod
+                pid_mode: if host_pid {
+                    Some("host".to_string())
+                } else if pod
                     .spec
                     .as_ref()
                     .and_then(|s| s.share_process_namespace)
