@@ -223,7 +223,11 @@ pub async fn patch_scale(
         .map(|r| r as i32);
 
     let mut updated_resource: Value = Value::Null;
-    for _retry in 0..5 {
+    // The deployment controller updates status concurrently. Five immediate
+    // retries lose against a busy store, especially on a slow SQLite WAL. Back
+    // off so a fresh read has a chance to win the compare-and-swap.
+    let mut delay = std::time::Duration::from_millis(10);
+    for _retry in 0..20 {
         let mut resource_obj: Value = state.storage.get(&key).await?;
 
         if let Some(replicas) = new_replicas {
@@ -242,6 +246,8 @@ pub async fn patch_scale(
                 break;
             }
             Err(Error::Conflict(_)) => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_millis(250));
                 continue;
             }
             Err(e) => return Err(e),
