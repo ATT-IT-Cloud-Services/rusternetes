@@ -109,10 +109,10 @@ pub struct PodSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_network: Option<bool>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "hostPID", skip_serializing_if = "Option::is_none")]
     pub host_pid: Option<bool>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "hostIPC", skip_serializing_if = "Option::is_none")]
     pub host_ipc: Option<bool>,
 
     /// Affinity rules for pod scheduling
@@ -2860,5 +2860,23 @@ mod tests {
             resolve_probe_port(&IntOrString::String("9000".to_string()), &c),
             Some(9000)
         );
+    }
+
+    #[test]
+    fn deserializes_kubernetes_host_pid_and_ipc_names() {
+        let spec: PodSpec = serde_json::from_value(serde_json::json!({
+            "containers": [],
+            "hostPID": true,
+            "hostIPC": true,
+            "hostNetwork": true
+        }))
+        .expect("PodSpec with hostPID/hostIPC");
+        assert_eq!(spec.host_pid, Some(true));
+        assert_eq!(spec.host_ipc, Some(true));
+        assert_eq!(spec.host_network, Some(true));
+
+        let json = serde_json::to_value(&spec).expect("serialize PodSpec");
+        assert_eq!(json["hostPID"], true);
+        assert_eq!(json["hostIPC"], true);
     }
 }
