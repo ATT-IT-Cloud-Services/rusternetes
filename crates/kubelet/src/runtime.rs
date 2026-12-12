@@ -2754,8 +2754,15 @@ impl ContainerRuntime {
             };
             // Create the directory now so fsGroup ownership is applied to it before
             // the container runtime would create it as root.
+            let existed = Path::new(&path).exists();
             std::fs::create_dir_all(&path)
                 .with_context(|| format!("Failed to create PersistentVolume path {}", path))?;
+            // A new claim directory is owned by root, which is outside the
+            // rootless user namespace. Give it to the mapped workload id.
+            #[cfg(unix)]
+            if !existed {
+                apply_host_path_owner(Path::new(&path));
+            }
             info!(
                 "Using PersistentVolumeClaim volume {} backed by PV {} at {}",
                 volume.name, pv_name, path
@@ -2926,6 +2933,14 @@ impl ContainerRuntime {
                             "PersistentVolume does not have a hostPath volume source"
                         ));
                     };
+
+                    #[cfg(unix)]
+                    if !Path::new(&path).exists() {
+                        std::fs::create_dir_all(&path).with_context(|| {
+                            format!("Failed to create ephemeral volume path {}", path)
+                        })?;
+                        apply_host_path_owner(Path::new(&path));
+                    }
 
                     info!(
                         "Using ephemeral volume {} backed by PVC {} and PV {} at {}",
