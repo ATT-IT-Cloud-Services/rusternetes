@@ -13,7 +13,7 @@ use rusternetes_common::resources::{
 };
 use rusternetes_storage::{build_key, Storage};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -181,6 +181,27 @@ pub(crate) fn setup_emptydir_dir(path: &str) -> std::io::Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777))?;
     }
     Ok(())
+}
+
+/// Set the owner of a freshly created hostPath volume root to the user and
+/// group that the node's container runtime maps workload ids to. A rootless
+/// Docker provisioner leaves the directory owned by root:1000, which is outside
+/// the user namespace, so the workload cannot write to it. The mapped owner is
+/// supplied by the node unit as `RUSTERNETES_VOLUME_OWNER`.
+fn apply_host_path_owner(path: &Path) {
+    let Ok(owner) = std::env::var("RUSTERNETES_VOLUME_OWNER") else {
+        return;
+    };
+    let Some((uid, gid)) = owner.split_once(':') else {
+        return;
+    };
+    if uid.trim().parse::<u32>().is_err() || gid.trim().parse::<u32>().is_err() {
+        return;
+    }
+    let owner = format!("{}:{}", uid.trim(), gid.trim());
+    // The volume root is brand new and still empty, so a single chown is enough.
+    let _ = Command::new("chown").arg(&owner).arg(path).output();
+    let _ = Command::new("chmod").arg("2775").arg(path).output();
 }
 
 impl ContainerRuntime {
@@ -2266,7 +2287,13 @@ impl ContainerRuntime {
             // Optionally create the directory if it doesn't exist
             if let Some(type_) = &host_path.type_ {
                 if type_ == "DirectoryOrCreate" {
+                    let existed = Path::new(&path).exists();
                     std::fs::create_dir_all(&path).context("Failed to create hostPath volume")?;
+                    // Only touch a directory this kubelet just created; existing
+                    // data already carries the ownership written by the workload.
+                    if !existed {
+                        apply_host_path_owner(Path::new(&path));
+                    }
                 }
             }
             info!("Using hostPath volume {} at {}", volume.name, path);
