@@ -8000,11 +8000,14 @@ impl ContainerRuntime {
 
     /// Collect CPU and memory usage for all containers belonging to pods on this node.
     /// Returns (cpu_millicores, memory_bytes).
-    pub async fn collect_node_metrics(&self, pod_names: &[String]) -> (u64, u64) {
+    /// Collect per-container samples from the runtime. The metrics.k8s.io API
+    /// reports these; reporting the pod's requests instead would make every
+    /// pod look like it uses exactly half its limit.
+    pub async fn collect_pod_metrics(&self, pod_names: &[String]) -> Vec<ContainerMetricsSample> {
         use futures::StreamExt;
 
         if pod_names.is_empty() {
-            return (0, 0);
+            return Vec::new();
         }
 
         let opts = ListContainersOptions {
@@ -8016,99 +8019,115 @@ impl ContainerRuntime {
             Ok(c) => c,
             Err(e) => {
                 warn!("Failed to list containers for metrics: {}", e);
-                return (0, 0);
+                return Vec::new();
             }
         };
 
         // Match containers to pods by name prefix ({pod_name}_{container_name})
-        // Skip pause containers — they have minimal resource usage
-        let node_containers: Vec<_> = containers
-            .iter()
-            .filter(|c| {
-                if let Some(names) = &c.names {
-                    for name in names {
-                        let clean = name.trim_start_matches('/');
-                        if clean.ends_with("_pause") {
-                            return false;
-                        }
-                        for pod_name in pod_names {
-                            if clean.starts_with(pod_name) {
-                                return true;
-                            }
-                        }
-                    }
+        // and skip pause containers — they have minimal resource usage.
+        let mut selected = Vec::new();
+        for container in &containers {
+            let Some(names) = &container.names else {
+                continue;
+            };
+            for name in names {
+                let clean = name.trim_start_matches('/');
+                if clean.ends_with("_pause") {
+                    continue;
                 }
-                false
-            })
-            .collect();
-
-        if node_containers.is_empty() {
-            return (0, 0);
+                let pod_name = pod_names
+                    .iter()
+                    .filter(|pod| clean.starts_with(&format!("{}_", pod)))
+                    .max_by_key(|pod| pod.len());
+                if let Some(pod_name) = pod_name {
+                    let container_name = clean
+                        .strip_prefix(&format!("{}_", pod_name))
+                        .unwrap_or(clean)
+                        .to_string();
+                    if let Some(id) = &container.id {
+                        selected.push((pod_name.clone(), container_name, id.clone()));
+                    }
+                    break;
+                }
+            }
         }
 
-        // Collect stats from all containers in parallel
+        if selected.is_empty() {
+            return Vec::new();
+        }
+
         let mut stat_futures = Vec::new();
-        for container in &node_containers {
-            if let Some(id) = &container.id {
-                let id_clone = id.clone();
-                let backend_ref = &self.backend;
-                stat_futures.push(async move {
-                    let stats_opts = StatsOptions {
-                        stream: true,
-                        one_shot: false,
-                    };
-                    let mut stream = backend_ref.stats(&id_clone, stats_opts);
-                    // Skip first sample (precpu_stats may be zeros), use second
-                    let _ = stream.next().await;
-                    let second = stream.next().await;
-                    drop(stream);
-                    second
-                });
-            }
+        for (pod_name, container_name, id) in selected {
+            let backend_ref = &self.backend;
+            stat_futures.push(async move {
+                let stats_opts = StatsOptions {
+                    stream: true,
+                    one_shot: false,
+                };
+                let mut stream = backend_ref.stats(&id, stats_opts);
+                // Skip the first sample (precpu_stats may be zeros), use the second.
+                let _ = stream.next().await;
+                let second = stream.next().await;
+                drop(stream);
+                (pod_name, container_name, second)
+            });
         }
 
         let results = futures::future::join_all(stat_futures).await;
-
-        let mut total_memory_bytes: u64 = 0;
-        let mut total_cpu_pct: f64 = 0.0;
-
-        for result in results {
-            if let Some(Ok(stats)) = result {
-                // Memory: usage minus cache
-                if let Some(usage) = stats.memory_usage {
-                    let cache = stats.memory_cache.unwrap_or(0);
-                    total_memory_bytes += usage.saturating_sub(cache);
-                }
-
-                // CPU: delta between current and previous sample
-                let total_usage = stats.cpu_total_usage;
-                if let Some(system_cpu) = stats.system_cpu_usage {
-                    let prev_total = stats.precpu_total_usage;
-                    let prev_system = stats.precpu_system_cpu_usage.unwrap_or(0);
-                    let cpu_delta = total_usage.saturating_sub(prev_total);
-                    let system_delta = system_cpu.saturating_sub(prev_system);
-                    if system_delta > 0 {
-                        let num_cpus = stats.online_cpus.unwrap_or(1);
-                        total_cpu_pct +=
-                            (cpu_delta as f64 / system_delta as f64) * num_cpus as f64 * 100.0;
-                    }
+        let mut samples = Vec::new();
+        for (pod_name, container_name, result) in results {
+            let Some(Ok(stats)) = result else {
+                continue;
+            };
+            let memory_bytes = stats
+                .memory_usage
+                .map(|usage| usage.saturating_sub(stats.memory_cache.unwrap_or(0)))
+                .unwrap_or(0);
+            let mut cpu_millicores = 0u64;
+            if let Some(system_cpu) = stats.system_cpu_usage {
+                let prev_total = stats.precpu_total_usage;
+                let prev_system = stats.precpu_system_cpu_usage.unwrap_or(0);
+                let cpu_delta = stats.cpu_total_usage.saturating_sub(prev_total);
+                let system_delta = system_cpu.saturating_sub(prev_system);
+                if system_delta > 0 {
+                    let num_cpus = stats.online_cpus.unwrap_or(1);
+                    // Percent of one core; 100% = 1000m.
+                    let pct = (cpu_delta as f64 / system_delta as f64) * num_cpus as f64 * 100.0;
+                    cpu_millicores = (pct * 10.0) as u64;
                 }
             }
+            samples.push(ContainerMetricsSample {
+                pod_name,
+                container_name,
+                cpu_millicores,
+                memory_bytes,
+            });
         }
 
-        // Convert CPU percentage to millicores (1 core = 1000m, so 3.5% = 35m)
-        let cpu_millicores = (total_cpu_pct * 10.0) as u64;
-
         debug!(
-            "Node metrics: {}m CPU, {} bytes memory ({} containers from {} pods)",
-            cpu_millicores,
-            total_memory_bytes,
-            node_containers.len(),
+            "Collected {} container samples from {} pods",
+            samples.len(),
             pod_names.len()
         );
-
-        (cpu_millicores, total_memory_bytes)
+        samples
     }
+
+    #[allow(dead_code)]
+    pub async fn collect_node_metrics(&self, pod_names: &[String]) -> (u64, u64) {
+        let samples = self.collect_pod_metrics(pod_names).await;
+        let cpu_millicores = samples.iter().map(|sample| sample.cpu_millicores).sum();
+        let memory_bytes = samples.iter().map(|sample| sample.memory_bytes).sum();
+        (cpu_millicores, memory_bytes)
+    }
+}
+
+/// One container's measured usage, as published to metrics.k8s.io.
+#[derive(Debug, Clone)]
+pub struct ContainerMetricsSample {
+    pub pod_name: String,
+    pub container_name: String,
+    pub cpu_millicores: u64,
+    pub memory_bytes: u64,
 }
 
 /// Parse a Kubernetes memory quantity string (e.g., "128Mi", "1Gi", "1000000") into bytes.

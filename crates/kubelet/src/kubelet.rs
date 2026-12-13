@@ -781,7 +781,9 @@ impl Kubelet {
     /// Collect container metrics from the runtime and write NodeMetrics to storage.
     /// The api-server reads these to serve the metrics.k8s.io API.
     async fn publish_node_metrics(&self) {
-        use rusternetes_common::resources::{NodeMetrics, NodeMetricsMetadata};
+        use rusternetes_common::resources::{
+            ContainerMetrics, NodeMetrics, NodeMetricsMetadata, PodMetrics, PodMetricsMetadata,
+        };
         use std::collections::BTreeMap;
 
         // Get pods assigned to this node
@@ -791,7 +793,7 @@ impl Kubelet {
             .await
             .unwrap_or_default();
 
-        let pod_names: Vec<String> = all_pods
+        let node_pods: Vec<&Pod> = all_pods
             .iter()
             .filter(|p| {
                 p.spec
@@ -800,10 +802,16 @@ impl Kubelet {
                     .map(|n| n == self.node_name)
                     .unwrap_or(false)
             })
-            .map(|p| p.metadata.name.clone())
+            .collect();
+        let pod_names: Vec<String> = node_pods
+            .iter()
+            .map(|pod| pod.metadata.name.clone())
             .collect();
 
-        let (cpu_millicores, memory_bytes) = self.runtime.collect_node_metrics(&pod_names).await;
+        // One runtime poll feeds both the node and the per-pod metrics.
+        let samples = self.runtime.collect_pod_metrics(&pod_names).await;
+        let cpu_millicores: u64 = samples.iter().map(|sample| sample.cpu_millicores).sum();
+        let memory_bytes: u64 = samples.iter().map(|sample| sample.memory_bytes).sum();
         let memory_mi = memory_bytes / (1024 * 1024);
 
         let mut usage = BTreeMap::new();
@@ -832,6 +840,60 @@ impl Kubelet {
             Err(_) => {
                 if let Err(e) = self.storage.create(&metrics_key, &metrics).await {
                     debug!("Failed to create node metrics: {}", e);
+                }
+            }
+        }
+
+        // Publish per-container usage. The metrics.k8s.io handlers read these;
+        // synthesising usage from requests made every pod look 50% loaded.
+        let mut by_pod: BTreeMap<String, Vec<ContainerMetrics>> = BTreeMap::new();
+        for sample in &samples {
+            let mut usage = BTreeMap::new();
+            usage.insert("cpu".to_string(), format!("{}m", sample.cpu_millicores));
+            usage.insert(
+                "memory".to_string(),
+                format!("{}Mi", sample.memory_bytes / (1024 * 1024)),
+            );
+            by_pod
+                .entry(sample.pod_name.clone())
+                .or_default()
+                .push(ContainerMetrics {
+                    name: sample.container_name.clone(),
+                    usage,
+                });
+        }
+
+        for pod in &node_pods {
+            let name = pod.metadata.name.clone();
+            let namespace = pod
+                .metadata
+                .namespace
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+            let timestamp = chrono::Utc::now();
+            let metrics = PodMetrics {
+                api_version: "metrics.k8s.io/v1beta1".to_string(),
+                kind: "PodMetrics".to_string(),
+                metadata: PodMetricsMetadata {
+                    name: name.clone(),
+                    namespace: namespace.clone(),
+                    creation_timestamp: Some(timestamp),
+                },
+                timestamp,
+                window: "30s".to_string(),
+                containers: by_pod.remove(&name).unwrap_or_default(),
+            };
+            let key = format!("/registry/metrics.k8s.io/pods/{}/{}", namespace, name);
+            match self.storage.get::<PodMetrics>(&key).await {
+                Ok(_) => {
+                    if let Err(e) = self.storage.update(&key, &metrics).await {
+                        debug!("Failed to update pod metrics: {}", e);
+                    }
+                }
+                Err(_) => {
+                    if let Err(e) = self.storage.create(&key, &metrics).await {
+                        debug!("Failed to create pod metrics: {}", e);
+                    }
                 }
             }
         }
