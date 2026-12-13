@@ -78,6 +78,91 @@ pub fn pod_status_equal(a: &Pod, b: &Pod) -> bool {
     serde_json::to_value(&a.status).ok() == serde_json::to_value(&b.status).ok()
 }
 
+/// Address the kubelet API should bind to. The kubelet is a node-internal
+/// endpoint: it must never listen on the public interface.
+///
+/// Prefers a private IPv4 on a physical NIC (the management network), then a
+/// non-loopback hostname address, then loopback. Docker bridges (`docker0`,
+/// `br-*`, `veth*`) are container plumbing and are skipped, otherwise the
+/// manager address would look like a bridge gateway.
+pub fn preferred_host_ip() -> String {
+    fn is_private(ip: &str) -> bool {
+        let mut octets = ip.split('.');
+        let a: u32 = match octets.next().and_then(|p| p.parse().ok()) {
+            Some(value) => value,
+            None => return false,
+        };
+        let b: u32 = match octets.next().and_then(|p| p.parse().ok()) {
+            Some(value) => value,
+            None => return false,
+        };
+        a == 10
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 168)
+            || (a == 100 && (64..=127).contains(&b))
+    }
+
+    if let Ok(output) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut fallback: Option<String> = None;
+        for line in text.lines() {
+            // "3: eth1    inet 172.16.40.2/24 brd 172.16.40.255 scope global eth1"
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 4 {
+                continue;
+            }
+            let iface = fields[1].trim_end_matches(':');
+            if iface == "lo"
+                || iface.starts_with("docker")
+                || iface.starts_with("br-")
+                || iface.starts_with("veth")
+                || iface.starts_with("virbr")
+                || iface.starts_with("cni")
+                || iface.starts_with("flannel")
+            {
+                continue;
+            }
+            let ip = match fields[3].split('/').next() {
+                Some(value) if !value.is_empty() => value,
+                _ => continue,
+            };
+            if is_private(ip) {
+                return ip.to_string();
+            }
+            fallback.get_or_insert_with(|| ip.to_string());
+        }
+        if let Some(ip) = fallback {
+            return ip;
+        }
+    }
+
+    if let Ok(hostname) = std::env::var("HOSTNAME") {
+        if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(hostname.as_str(), 0u16)) {
+            for addr in addrs {
+                if let std::net::IpAddr::V4(ip) = addr.ip() {
+                    if !ip.is_loopback() {
+                        return ip.to_string();
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(output) = std::process::Command::new("hostname").arg("-i").output() {
+        let ip = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if !ip.is_empty() && ip != "127.0.0.1" {
+            return ip;
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
 impl Kubelet {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
@@ -480,27 +565,10 @@ impl Kubelet {
     /// In Docker, resolves the container hostname to get the network IP.
     /// Falls back to 127.0.0.1 if detection fails.
     fn detect_internal_ip() -> String {
-        // Try to resolve our own hostname to get the Docker network IP
-        if let Ok(hostname) = std::env::var("HOSTNAME") {
-            if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(hostname.as_str(), 0u16))
-            {
-                for addr in addrs {
-                    if let std::net::IpAddr::V4(ip) = addr.ip() {
-                        if !ip.is_loopback() {
-                            return ip.to_string();
-                        }
-                    }
-                }
-            }
-        }
-        // Fallback: try to find a non-loopback IP from network interfaces
-        if let Ok(output) = std::process::Command::new("hostname").arg("-i").output() {
-            let ip_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !ip_str.is_empty() && ip_str != "127.0.0.1" {
-                return ip_str;
-            }
-        }
-        "127.0.0.1".to_string()
+        // The kubelet API binds to this address and the API server proxies to
+        // it, so both must agree. Prefer the private management IPv4 instead
+        // of the public interface.
+        crate::kubelet::preferred_host_ip()
     }
 
     async fn update_node_status(&self) -> Result<()> {

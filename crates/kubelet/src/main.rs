@@ -235,8 +235,13 @@ async fn run() -> Result<()> {
     let kubelet_config = Arc::new(kubelet_config);
     let kubelet_config_clone = kubelet_config.clone();
 
-    // Start metrics and config server
-    let metrics_addr = format!("0.0.0.0:{}", runtime_config.metrics_bind_port);
+    // Start metrics and config server. Bind to the node's internal address,
+    // never the public interface.
+    let metrics_addr = format!(
+        "{}:{}",
+        rusternetes_kubelet::preferred_host_ip(),
+        runtime_config.metrics_bind_port
+    );
     info!(
         "Starting kubelet API server on {} (metrics + configz)",
         metrics_addr

@@ -87,6 +87,12 @@ struct Args {
     #[arg(long, default_value = "3")]
     kubelet_sync_interval: u64,
 
+    /// Bind address for the embedded kubelet API/metrics server. Empty means a
+    /// private IPv4 on a physical interface (never the public one). The
+    /// RUSTERNETES_KUBELET_METRICS_BIND_ADDRESS env var is used as a fallback.
+    #[arg(long, default_value = "")]
+    kubelet_metrics_bind_address: String,
+
     /// Kube-proxy sync interval in seconds
     #[arg(long, default_value = "1")]
     proxy_sync_interval: u64,
@@ -276,6 +282,11 @@ async fn run() -> Result<()> {
         network: args.network,
         sync_interval: args.kubelet_sync_interval,
         metrics_port: 10250,
+        metrics_bind_address: if args.kubelet_metrics_bind_address.trim().is_empty() {
+            std::env::var("RUSTERNETES_KUBELET_METRICS_BIND_ADDRESS").unwrap_or_default()
+        } else {
+            args.kubelet_metrics_bind_address.clone()
+        },
         kubernetes_service_host: args
             .kubernetes_service_host
             .clone()

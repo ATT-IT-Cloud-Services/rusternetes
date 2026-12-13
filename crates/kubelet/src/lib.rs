@@ -7,7 +7,7 @@ pub mod eviction;
 pub mod kubelet;
 pub mod runtime;
 
-pub use kubelet::PodWorkerState;
+pub use kubelet::{preferred_host_ip, PodWorkerState};
 
 use config::KubeletConfiguration;
 use rusternetes_storage::{Storage, StorageBackend};
@@ -23,6 +23,9 @@ pub struct KubeletConfig {
     pub network: String,
     pub sync_interval: u64,
     pub metrics_port: u16,
+    /// Address the kubelet API/metrics server binds to. Empty means
+    /// [`preferred_host_ip`], i.e. a private address on a physical interface.
+    pub metrics_bind_address: String,
     pub kubernetes_service_host: String,
     pub pod_prefer_cluster_dns: bool,
 }
@@ -37,6 +40,7 @@ impl Default for KubeletConfig {
             network: "rusternetes-network".to_string(),
             sync_interval: 3,
             metrics_port: 10250,
+            metrics_bind_address: String::new(),
             kubernetes_service_host: "127.0.0.1".to_string(),
             pod_prefer_cluster_dns: false,
         }
@@ -91,7 +95,12 @@ pub async fn run(storage: Arc<StorageBackend>, config: KubeletConfig) -> anyhow:
     let kubelet_config = Arc::new(kubelet_config);
     let kubelet_config_clone = kubelet_config.clone();
 
-    let metrics_addr = format!("0.0.0.0:{}", config.metrics_port);
+    let metrics_bind_address = if config.metrics_bind_address.trim().is_empty() {
+        preferred_host_ip()
+    } else {
+        config.metrics_bind_address.trim().to_string()
+    };
+    let metrics_addr = format!("{}:{}", metrics_bind_address, config.metrics_port);
     info!(
         "Starting kubelet API server on {} (metrics + configz)",
         metrics_addr
